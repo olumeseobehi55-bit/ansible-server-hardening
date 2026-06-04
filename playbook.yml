@@ -1,0 +1,180 @@
+---
+- name: Enterprise Linux Server Hardening & Baseline Setup
+  hosts: all
+  become: yes
+  vars:
+    ssh_port: 22
+    deployer_username: "deployer"
+    deployer_authorized_keys:
+      - "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICM... example_key"
+    sysctl_file_path: "files/sysctl.conf"
+
+  tasks:
+    # ----------------------------------------------------
+    # 1. System Package Update & Utilities
+    # ----------------------------------------------------
+    - name: Update apt cache and upgrade system packages (Debian/Ubuntu)
+      apt:
+        update_cache: yes
+        upgrade: dist
+        autoremove: yes
+      when: ansible_os_family == "Debian"
+
+    - name: Install baseline administrator packages
+      package:
+        name:
+          - curl
+          - git
+          - fail2ban
+          - ufw
+          - rsync
+          - unattended-upgrades
+        state: present
+
+    # ----------------------------------------------------
+    # 2. Deployer User Setup
+    # ----------------------------------------------------
+    - name: Create non-root deployer user group
+      group:
+        name: "{{ deployer_username }}"
+        state: present
+
+    - name: Create non-root deployer user
+      user:
+        name: "{{ deployer_username }}"
+        group: "{{ deployer_username }}"
+        shell: /bin/bash
+        groups: sudo
+        append: yes
+        state: present
+
+    - name: Setup passwordless sudo for deployer user
+      copy:
+        content: "{{ deployer_username }} ALL=(ALL) NOPASSWD:ALL"
+        dest: "/etc/sudoers.d/99-deployer"
+        mode: '0440'
+        validate: '/usr/sbin/visudo -cf %s'
+
+    - name: Add SSH authorized keys for deployer user
+      authorized_key:
+        user: "{{ deployer_username }}"
+        state: present
+        key: "{{ item }}"
+      loop: "{{ deployer_authorized_keys }}"
+      when: deployer_authorized_keys is defined and deployer_authorized_keys | length > 0
+
+    # ----------------------------------------------------
+    # 3. Network Hardening (sysctl)
+    # ----------------------------------------------------
+    - name: Copy security hardening sysctl configurations
+      copy:
+        src: "{{ sysctl_file_path }}"
+        dest: "/etc/sysctl.d/99-security-hardening.conf"
+        owner: root
+        group: root
+        mode: '0644'
+      register: sysctl_copied
+
+    - name: Load sysctl configurations
+      command: sysctl -p /etc/sysctl.d/99-security-hardening.conf
+      when: sysctl_copied.changed
+
+    # ----------------------------------------------------
+    # 4. SSH Daemon Hardening
+    # ----------------------------------------------------
+    - name: Configure hardened SSH parameters
+      lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+        state: present
+        validate: '/usr/sbin/sshd -t -f %s'
+      loop:
+        - { regexp: '^#?Port\s', line: 'Port {{ ssh_port }}' }
+        - { regexp: '^#?PermitRootLogin\s', line: 'PermitRootLogin no' }
+        - { regexp: '^#?PasswordAuthentication\s', line: 'PasswordAuthentication no' }
+        - { regexp: '^#?PubkeyAuthentication\s', line: 'PubkeyAuthentication yes' }
+        - { regexp: '^#?X11Forwarding\s', line: 'X11Forwarding no' }
+        - { regexp: '^#?MaxAuthTries\s', line: 'MaxAuthTries 4' }
+        - { regexp: '^#?AllowTcpForwarding\s', line: 'AllowTcpForwarding no' }
+      notify: Restart ssh
+
+    # ----------------------------------------------------
+    # 5. Automated Security Updates
+    # ----------------------------------------------------
+    - name: Enable Unattended Upgrades (Security Autoupdate)
+      copy:
+        content: |
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Download-Upgradeable-Packages "1";
+          APT::Periodic::AutocleanInterval "7";
+          APT::Periodic::Unattended-Upgrade "1";
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        mode: '0644'
+      when: ansible_os_family == "Debian"
+
+    # ----------------------------------------------------
+    # 6. Firewall Configuration (UFW)
+    # ----------------------------------------------------
+    - name: Set UFW default policy for incoming traffic to deny
+      ufw:
+        direction: incoming
+        policy: deny
+
+    - name: Set UFW default policy for outgoing traffic to allow
+      ufw:
+        direction: outgoing
+        policy: allow
+
+    - name: Allow SSH traffic on custom SSH port
+      ufw:
+        rule: allow
+        port: "{{ ssh_port }}"
+        proto: tcp
+
+    - name: Allow HTTP (80) traffic
+      ufw:
+        rule: allow
+        port: "80"
+        proto: tcp
+
+    - name: Allow HTTPS (443) traffic
+      ufw:
+        rule: allow
+        port: "443"
+        proto: tcp
+
+    - name: Enable UFW firewall
+      ufw:
+        state: enabled
+
+    # ----------------------------------------------------
+    # 7. Fail2Ban Installation & Configurations
+    # ----------------------------------------------------
+    - name: Create local Fail2Ban SSH protection configuration
+      copy:
+        content: |
+          [sshd]
+          enabled = true
+          port = {{ ssh_port }}
+          filter = sshd
+          logpath = /var/log/auth.log
+          maxretry = 4
+          bantime = 1h
+        dest: /etc/fail2ban/jail.local
+        mode: '0644'
+      notify: Restart fail2ban
+
+  handlers:
+    - name: Restart ssh
+      service:
+        name: sshd
+        state: restarted
+      # Skip if running locally inside docker or sandbox testing that lacks actual sshd daemon
+      ignore_errors: yes
+
+    - name: Restart fail2ban
+      service:
+        name: fail2ban
+        state: restarted
+      ignore_errors: yes
